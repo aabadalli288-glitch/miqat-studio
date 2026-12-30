@@ -1,0 +1,201 @@
+# MIQAT Studio — automatic library publisher
+# Install at .github/workflows/miqat-library.yml on the default branch.
+name: MIQAT Library Auto Publish
+on:
+  push:
+    paths:
+      - 'library/**'
+      - '.github/workflows/miqat-library.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: miqat-library-publisher
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: ${{ github.ref_name == github.event.repository.default_branch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout latest default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install image processor
+        run: python -m pip install 'Pillow>=12.0,<13'
+      - name: Prepare and publish library
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PYTHON'
+          import hashlib, io, json, os, re, subprocess, tempfile, time, warnings, zipfile
+          from pathlib import Path
+          from PIL import Image, ImageOps
+          
+          ROOT = Path('library')
+          CATEGORIES = ['أدعية','القرآن','صباح الخير','مساء الخير','الجمعة','أذكار','الصلوات','روحانيات','مناسبات دينية','خلفيات الهاتف']
+          VIRTUAL = {'الكل','المكتبة','مكتبة التحميلات','تصاميمي','المفضلة','مضاف حديثاً','تصاميم الموسم','مختارات لك'}
+          SAFE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
+          HEX = re.compile(r'[a-f0-9]{64}\Z')
+          MIB = 1024 * 1024
+          MIN_EXISTING = 111  # حماية المكتبة الحالية من الرجوع إلى فهرس قديم
+          EXT = {'.jpg','.jpeg','.png','.webp','.bmp','.tif','.tiff','.gif'}
+          Image.MAX_IMAGE_PIXELS = 40_000_000
+          warnings.simplefilter('error', Image.DecompressionBombWarning)
+          
+          def require(ok, message):
+              if not ok: raise ValueError(message)
+          
+          def digest(data): return hashlib.sha256(data).hexdigest()
+          
+          def run(*args):
+              return subprocess.check_output(args, text=True).strip()
+          
+          def validate(m, minimum=MIN_EXISTING):
+              require(m.get('schema') == 1 and type(m.get('version')) is int and 0 < m['version'] < 2147483647, 'Invalid manifest schema/version')
+              rows = m.get('designs')
+              require(isinstance(rows,list) and minimum <= len(rows) <= 5000, f'Manifest count must be {minimum}..5000; refusing to overwrite an older library')
+              ids, paths, sizes = set(), set(), {}
+              for d in rows:
+                  for k in ('id','category','title','text','file','tag','pack','sha256'):
+                      require(isinstance(d.get(k),str), f'Missing or invalid {k}')
+                  require(d['id'].strip() and d['id'] not in ids, 'Duplicate/empty id'); ids.add(d['id'])
+                  for k in ('file','tag','pack'):
+                      require(SAFE.fullmatch(d[k]), f'Unsafe {k}')
+                  require(d['file'].endswith('.webp') and d['pack'].endswith('.zip'), 'Invalid asset extension')
+                  key = (d['tag'],d['pack'],d['file']); require(key not in paths,'Duplicate asset path'); paths.add(key)
+                  require(HEX.fullmatch(d['sha256']) and type(d.get('bytes')) is int and 1 <= d['bytes'] <= 12*MIB,'Invalid hash/size')
+                  require(sizes.setdefault(d['sha256'],d['bytes']) == d['bytes'],'Conflicting hash sizes')
+                  thumb = d.get('thumbnail',''); require(isinstance(thumb,str) and (not thumb or SAFE.fullmatch(thumb)), 'Invalid thumbnail')
+              return m
+          
+          def category_ok(c):
+              return bool(c.strip()) and c == c.strip() and c not in VIRTUAL and not c.startswith('.') and not any(x in c for x in ('/','\\','\x00','\n','\r')) and len(c.encode('utf-8')) <= 240
+          
+          def folders(m):
+              for cat in sorted(set(CATEGORIES) | {d['category'] for d in m['designs']}):
+                  if not category_ok(cat):
+                      print('Skipping non-folder category:', repr(cat)); continue
+                  p = ROOT/cat
+                  require(not ROOT.is_symlink() and not p.is_symlink(), 'Symlink not allowed')
+                  p.mkdir(parents=True, exist_ok=True)
+                  marker = p/'.gitkeep'
+                  require(not marker.is_symlink(),'Symlink not allowed')
+                  marker.touch(exist_ok=True)
+          
+          def convert(raw):
+              with Image.open(io.BytesIO(raw)) as original:
+                  require(not getattr(original,'is_animated',False),'Animated images are not supported; upload a still image')
+                  im = ImageOps.exif_transpose(original)
+                  im = im.convert('RGBA' if 'A' in im.getbands() or 'transparency' in im.info else 'RGB')
+                  im.thumbnail((2400,2400), Image.Resampling.LANCZOS)
+                  output = io.BytesIO(); im.save(output,'WEBP',quality=90,method=6)
+                  data = output.getvalue(); require(0 < len(data) <= 12*MIB,'Converted image too large')
+                  # Thumb is made from the published image, matching its appearance.
+                  with Image.open(io.BytesIO(data)) as small:
+                      small.thumbnail((360,480),Image.Resampling.LANCZOS)
+                      t = io.BytesIO(); small.save(t,'WEBP',quality=75)
+                  thumb = t.getvalue(); require(0 < len(thumb) <= 512*1024,'Thumbnail too large')
+                  return data, thumb
+          
+          def build(m, tag, out, root=ROOT):
+              require(SAFE.fullmatch(tag) and all(d['tag'] != tag for d in m['designs']),'Invalid/reused release tag')
+              pack = f'designs-{tag}.zip'; require(SAFE.fullmatch(pack),'Pack name too long')
+              previous = m['designs']; rows = list(previous); seen = {d['sha256'] for d in previous}
+              raw_seen = {d.get('sourceSha256') for d in previous if isinstance(d.get('sourceSha256'),str)} | seen
+              blobs = {}; skipped = 0; total = 0; now = int(time.time()*1000)
+              require(not root.is_symlink(),'Symlink not allowed')
+              for cat in sorted(root.iterdir()):
+                  require(not cat.is_symlink(),'Symlink not allowed')
+                  if not cat.is_dir() or cat.name.startswith('.'): continue
+                  require(category_ok(cat.name),f'Invalid category folder: {cat.name}')
+                  for p in sorted(cat.iterdir()):
+                      require(not p.is_symlink(),'Symlink not allowed')
+                      if p.name.startswith('.'): continue
+                      require(not p.is_dir(),f'Upload directly inside the category, not a subfolder: {p}')
+                      if p.suffix.lower() not in EXT:
+                          if p.suffix.lower() in {'.md','.txt'}: continue
+                          raise ValueError(f'Unsupported file type: {p}')
+                      require(p.is_file() and 0 < p.stat().st_size <= 30*MIB,f'Invalid source size (max 30 MiB): {p}')
+                      raw = p.read_bytes(); source = digest(raw)
+                      if source in raw_seen: skipped += 1; continue
+                      try: data, thumb = convert(raw)
+                      except Exception as e: raise ValueError(f'Image failed: {p}: {e}') from e
+                      sha = digest(data)
+                      if sha in seen: raw_seen.add(source); skipped += 1; continue
+                      f = f'miqat-{sha}.webp'; tf = 'thumb-'+f
+                      title = p.stem.replace('_',' ').replace('-',' ').strip()[:160] or cat.name
+                      rows.append(dict(id='auto-'+sha, category=cat.name, title=title, text='', file=f, tag=tag, pack=pack, sha256=sha, bytes=len(data), addedAt=now, direct=True, thumbnail=tf, sourceSha256=source))
+                      seen.add(sha); raw_seen.add(source); total += len(data)
+                      require(len(rows)-len(previous) <= 200,'Maximum 200 new images per publication; split the uploads')
+                      require(total <= 120*MIB,'New pack exceeds 120 MiB; split the uploads')
+                      blobs[f] = (data,thumb)
+              print(f'New designs: {len(blobs)}; duplicates skipped: {skipped}; total: {len(rows)}')
+              if not blobs: return 0
+              new = dict(m, version=m['version']+1, designs=rows)
+              validate(new, len(previous))
+              require(rows[:len(previous)] == previous, 'Previous entries changed')
+              encoded = (json.dumps(new,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
+              require(len(encoded) <= 8*MIB,'Manifest exceeds app limit')
+              out.mkdir(parents=True,exist_ok=False)
+              with zipfile.ZipFile(out/pack,'w',zipfile.ZIP_STORED) as z:
+                  for f,(data,thumb) in blobs.items():
+                      z.writestr(f,data); (out/f).write_bytes(data); (out/('thumb-'+f)).write_bytes(thumb)
+              require((out/pack).stat().st_size <= 128*MIB,'Pack exceeds app limit')
+              with zipfile.ZipFile(out/pack) as z:
+                  require(z.testzip() is None,'Pack integrity failure')
+                  for f,(data,_) in blobs.items(): require(digest(z.read(f)) == digest(data),'Pack checksum mismatch')
+              (out/'manifest.json').write_bytes(encoded)
+              return len(blobs)
+          
+          def latest():
+              # Query GitHub live on the runner; never fall back to the bundled sample.
+              rel = json.loads(run('gh','api',f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/latest"))
+              require(not rel['draft'] and not rel['prerelease'],'Latest release must be published and stable')
+              return rel['tag_name']
+          
+          def download_manifest(tag, dest):
+              dest.mkdir(); run('gh','release','download',tag,'--pattern','manifest.json','--dir',str(dest))
+              p = dest/'manifest.json'; require(p.stat().st_size <= 8*MIB,'Manifest too large')
+              return p.read_bytes()
+          
+          def main():
+              with tempfile.TemporaryDirectory() as tmp:
+                  base = Path(tmp); old_tag = latest(); raw = download_manifest(old_tag,base/'current')
+                  m = validate(json.loads(raw)); print('Using live release:',old_tag,'with',len(m['designs']),'designs')
+                  folders(m)
+                  # Commit category placeholders, including categories discovered in the live manifest.
+                  run('git','add','--','library')
+                  if subprocess.run(['git','diff','--cached','--quiet']).returncode == 1:
+                      run('git','config','user.name','github-actions[bot]')
+                      run('git','config','user.email','41898282+github-actions[bot]@users.noreply.github.com')
+                      run('git','commit','-m','MIQAT: prepare library categories')
+                      run('git','push','origin','HEAD:refs/heads/'+os.environ['DEFAULT_BRANCH'])
+                  tag = f"miqat-v{m['version']+1}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+                  out = base/'release'; count = build(m,tag,out)
+                  if not count:
+                      print('No new images; no release created.'); return
+                  require(latest()==old_tag and download_manifest(old_tag,base/'check1')==raw,'Library changed; rerun to avoid losing designs')
+                  target = run('git','rev-parse','HEAD')
+                  run('gh','release','create',tag,'--draft','--target',target,'--title',f'MIQAT Studio | {m["version"]+1}','--notes',f'إضافة {count} تصميم جديد. الإجمالي: {len(m["designs"])+count}.')
+                  # A failed upload leaves an unpublished draft; the previous live release remains active.
+                  files = sorted(out.iterdir())
+                  for group in range(0,len(files),30):
+                      run('gh','release','upload',tag,*map(str,files[group:group+30]))
+                  assets = json.loads(run('gh','release','view',tag,'--json','assets'))['assets']
+                  require({a['name']:a['size'] for a in assets} == {p.name:p.stat().st_size for p in files},'Uploaded asset list/size mismatch')
+                  require(latest()==old_tag and download_manifest(old_tag,base/'check2')==raw,'Library changed during upload; draft not published')
+                  run('gh','release','edit',tag,'--draft=false','--latest')
+                  print('Published:',tag)
+          
+          if __name__ == '__main__': main()
+          PYTHON
