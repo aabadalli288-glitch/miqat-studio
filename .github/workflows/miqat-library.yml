@@ -6,6 +6,8 @@ on:
     paths:
       - 'library/**'
       - 'audio/**'
+      - '.miqat/admin.json'
+      - '.miqat/trash/**'
       - 'scripts/publish.py'
       - '.github/workflows/miqat-library.yml'
   workflow_dispatch:
@@ -72,3 +74,35 @@ jobs:
         shell: bash
         run: python scripts/publish.py
  
+
+      - name: Verify live manifest and update dashboard mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          tag=$(gh release view --json tagName -q .tagName)
+          gh release download "$tag" --pattern manifest.json --dir "$temp"
+          python - "$temp/manifest.json" "$tag" "$temp/published.json" <<'PY'
+          import json,sys,os
+          from pathlib import Path
+          manifest=json.loads(Path(sys.argv[1]).read_text())
+          assert manifest['schema']==1 and isinstance(manifest['designs'],list)
+          Path(sys.argv[3]).write_text(json.dumps({'tag':sys.argv[2],'manifest':manifest,'runId':os.environ['GITHUB_RUN_ID']},ensure_ascii=False),encoding='utf-8')
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            git fetch origin "$DEFAULT_BRANCH"
+            git reset --hard FETCH_HEAD
+            mkdir -p .miqat
+            cp "$temp/published.json" .miqat/published.json
+            git add .miqat/published.json
+            if git diff --cached --quiet; then exit 0; fi
+            git commit -m 'MIQAT: mirror verified live manifest'
+            if git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"; then exit 0; fi
+          done
+          exit 1
