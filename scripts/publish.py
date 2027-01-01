@@ -123,7 +123,7 @@ def audio_cover(p):
         im=ImageOps.exif_transpose(im).convert('RGB'); im.thumbnail((720,720),Image.Resampling.LANCZOS)
         out=io.BytesIO(); im.save(out,'WEBP',quality=82); return out.getvalue()
 
-def build_audio(m, tag, root, allow_bulk):
+def build_audio(m, tag, root, allow_bulk, overrides=None):
     old=audio_validate(m.get('audio',[])); state=m.get('miqatAudioAutomation',{})
     retired=audio_validate(state.get('retired',[])); audio_validate(old+retired)
     def managed_audio(a): return a['id']=='audio-'+a['sha256'] and a.get('managedBy')=='folder'
@@ -157,12 +157,37 @@ def build_audio(m, tag, root, allow_bulk):
     require(not missing or root.exists(),'Audio source folder missing; refusing to delete')
     require(len(missing)<=20 or allow_bulk,'More than 20 audio deletions; confirmation required')
     for i in missing: archive[i]=active.pop(i)
+    admin_overrides(active, archive, overrides or {}, managed_audio)
     rows=list(active.values()); new_state=dict(retired=list(archive.values()),paths=paths)
     audio_validate(rows+new_state['retired'])
     return rows,new_state,files,rows!=old or (bool(managed or seen or state) and new_state!=state)
 
 
-def build(m, tag, out, root=ROOT, action='none', legacy_id='', new_title='', new_category='', allow_bulk=False, audio_root=AUDIO_ROOT, backfill=False):
+def admin_overrides(active, archive, overrides, is_managed):
+    # Preserve historical records and immutable release assets; only change visibility/metadata.
+    for ident, change in overrides.items():
+        row = active.get(ident) or archive.get(ident)
+        if row is None or is_managed(row): continue
+        row = dict(row)
+        if 'title' in change:
+            title=change['title']; require(isinstance(title,str) and 0<len(title)<=160 and not any(c in title for c in '\r\n\x00'),'Invalid admin title'); row['title']=title
+        if 'category' in change:
+            require(category_ok(change['category']),'Invalid admin category'); row['category']=change['category']
+        hidden=change.get('hidden',ident in archive)
+        require(type(hidden) is bool,'Invalid admin visibility')
+        active.pop(ident,None); archive.pop(ident,None)
+        (archive if hidden else active)[ident]=row
+
+def read_admin(path=Path('.miqat/admin.json')):
+    if not path.exists(): return {'image':{},'audio':{}}
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size<=4*MIB,'Invalid admin state')
+    state=json.loads(path.read_text(encoding='utf-8'))
+    require(isinstance(state,dict),'Invalid admin state')
+    for k in ('image','audio'):
+        require(isinstance(state.get(k,{}),dict) and all(isinstance(v,dict) for v in state.get(k,{}).values()),'Invalid admin overrides')
+    return state
+
+def build(m, tag, out, root=ROOT, action='none', legacy_id='', new_title='', new_category='', allow_bulk=False, audio_root=AUDIO_ROOT, backfill=False, admin=None):
     validate(m); retired=catalog(m)
     all_rows=m['designs']+retired
     require(SAFE.fullmatch(tag) and all(d['tag'] != tag for d in all_rows),'Invalid/reused release tag')
@@ -241,13 +266,14 @@ def build(m, tag, out, root=ROOT, action='none', legacy_id='', new_title='', new
     require(not missing or 'miqatAutomation' in m or allow_bulk,'First migration: managed source files missing; restore files or run with confirm_bulk_delete')
     require(len(missing)<=20 or allow_bulk,'More than 20 managed deletions; run manually with confirm_bulk_delete')
     for ident in missing: archive[ident]=active.pop(ident)
+    admin_overrides(active, archive, (admin or {}).get('image',{}), managed)
     rows=list(active.values()); archived=list(archive.values())
     state=dict(retired=archived,paths=paths)
     old_ids={d['id']:d for d in m['designs']}
     added=sum(i not in old_ids for i in active); removed=sum(i not in active for i in old_ids)
     edited=sum(i in old_ids and (d['title'],d['category'])!=(old_ids[i]['title'],old_ids[i]['category']) for i,d in active.items())
     print(f'Added/restored: {added}; removed: {removed}; edited: {edited}; duplicates skipped: {skipped}; total: {len(rows)}')
-    audio, audio_state, audio_files, audio_changed = build_audio(m,tag,audio_root,allow_bulk)
+    audio, audio_state, audio_files, audio_changed = build_audio(m,tag,audio_root,allow_bulk,(admin or {}).get('audio',{}))
     rows=[dict(d) for d in rows]
     filled=backfill_thumbnails(rows) if backfill else 0
     if rows==m['designs'] and state==m.get('miqatAutomation') and not audio_changed and not filled: return None
@@ -329,7 +355,7 @@ def main():
         folders(m)
         tag = f"miqat-v{m['version']+1}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
         out = base/'release'
-        stats = build(m,tag,out,action=os.getenv('LEGACY_ACTION') or 'none',legacy_id=os.getenv('LEGACY_ID','').strip(),new_title=os.getenv('LEGACY_TITLE',''),new_category=os.getenv('LEGACY_CATEGORY',''),allow_bulk=os.getenv('CONFIRM_BULK','').lower()=='true',backfill=os.getenv('BACKFILL','').lower()=='true')
+        stats = build(m,tag,out,action=os.getenv('LEGACY_ACTION') or 'none',legacy_id=os.getenv('LEGACY_ID','').strip(),new_title=os.getenv('LEGACY_TITLE',''),new_category=os.getenv('LEGACY_CATEGORY',''),allow_bulk=os.getenv('CONFIRM_BULK','').lower()=='true',backfill=os.getenv('BACKFILL','').lower()=='true',admin=read_admin())
         if stats: folders(json.loads((out/'manifest.json').read_text()))
         # Commit category placeholders, including categories discovered in the live manifest.
         run('git','add','--','library')
